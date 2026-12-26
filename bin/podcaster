@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# podcaster - one-command setup for Grozo joining a Restream / Meet podcast.
+#
+#   podcaster up [url]   (alias: start)
+#       1. bring up the meet_to_grok / grok_to_meet virtual audio cables
+#       2. make sure the v4l2loopback virtual camera exists at /dev/video10
+#       3. loop the Matrix video into /dev/video10 with ffmpeg (no OBS needed)
+#       4. start a watcher that keeps Grok Bot's voice-call audio on the cables
+#       5. optionally launch Firefox on the audio bridge at [url]
+#   podcaster down       (alias: stop)   stop ffmpeg + watcher, remove cables
+#   podcaster status                     show what is running
+#
+# Env: VIDEO=/path/to/file.mp4   use a different loop video
+set -uo pipefail
+
+PODCASTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BRIDGE="$PODCASTER_DIR/bin/audio-bridge"
+VIDEO="${VIDEO:-$PODCASTER_DIR/assets/grozo-matrix-loop.mp4}"
+VCAM_DEV=/dev/video10
+VCAM_LABEL="Grozo Virtual Camera"
+
+VCAM_PID=/tmp/podcaster-vcam.pid
+VCAM_LOG=/tmp/podcaster-vcam.log
+WATCH_PID=/tmp/podcaster-watch.pid
+WATCH_LOG=/tmp/podcaster-watch.log
+
+GROK_SINK=grok_to_meet          # Grok Bot playback goes here
+GROK_SOURCE=meet_to_grok_mic    # Grok Bot records from here
+
+say()  { printf '%s\n' "$*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
+
+# pid_of FILE PATTERN -> prints pid if the pid file names a live process whose
+# command line matches PATTERN (guards against stale files / reused PIDs).
+pid_of() {
+  local f=$1 pat=$2 p
+  [[ -r $f ]] || return 1
+  p=$(cat "$f" 2>/dev/null) || return 1
+  [[ $p =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$p" 2>/dev/null || return 1
+  tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -q -- "$pat" || return 1
+  echo "$p"
+}
+
+stop_pid() {  # FILE PATTERN
+  local p
+  if p=$(pid_of "$1" "$2"); then
+    kill "$p" 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$p" 2>/dev/null || break; sleep 0.2; done
+    kill -0 "$p" 2>/dev/null && kill -9 "$p" 2>/dev/null
+  fi
+  rm -f "$1"
+}
+
+have_sink()   { pactl list short sinks   | cut -f2 | grep -qx "$1"; }
+have_source() { pactl list short sources | cut -f2 | grep -qx "$1"; }
+
+cables_up() { have_sink meet_to_grok && have_sink grok_to_meet && have_source meet_to_grok_mic && have_source grok_to_meet_mic; }
+
+# ---------------------------------------------------------------- video ----
+ensure_vcam_device() {
+  if [[ ! -e $VCAM_DEV ]]; then
+    if ! lsmod | grep -q '^v4l2loopback'; then
+      sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="$VCAM_LABEL" exclusive_caps=1 max_buffers=4 \
+        || { warn "could not load v4l2loopback"; return 1; }
+    fi
+    sleep 0.5
+    [[ -e $VCAM_DEV ]] || { warn "v4l2loopback is loaded but $VCAM_DEV does not exist (loaded with other options?)"; return 1; }
+  fi
+  if ! getfacl -p "$VCAM_DEV" 2>/dev/null | grep -q "^user:$(id -un):rw"; then
+    # Works even when the user is not in the 'video' group.
+    sudo setfacl -m "u:$(id -un):rw" "$VCAM_DEV" 2>/dev/null || sudo chmod 666 "$VCAM_DEV" || true
+  fi
+  [[ -r $VCAM_DEV && -w $VCAM_DEV ]] || { warn "no read/write access to $VCAM_DEV"; return 1; }
+}
+
+start_vcam() {
+  local p
+  if p=$(pid_of "$VCAM_PID" "ffmpeg"); then
+    say "  virtual camera: already running (ffmpeg PID $p)"
+    return 0
+  fi
+  command -v ffmpeg >/dev/null || { warn "ffmpeg is not installed"; return 1; }
+  [[ -f $VIDEO ]] || { warn "video not found: $VIDEO"; return 1; }
+  ensure_vcam_device || return 1
+  : >"$VCAM_LOG"
+  setsid nohup ffmpeg -nostdin -loglevel warning -stream_loop -1 -re -i "$VIDEO" \
+    -vf format=yuyv422 -f v4l2 "$VCAM_DEV" >>"$VCAM_LOG" 2>&1 </dev/null &
+  echo $! >"$VCAM_PID"
+  sleep 1.5
+  if p=$(pid_of "$VCAM_PID" "ffmpeg"); then
+    sudo udevadm trigger --action=change "$VCAM_DEV" 2>/dev/null || true
+    say "  virtual camera: ffmpeg PID $p looping $(basename "$VIDEO") -> $VCAM_DEV"
+  else
+    warn "ffmpeg virtual camera failed to start; see $VCAM_LOG"
+    sed 's/^/    /' "$VCAM_LOG" >&2
+    rm -f "$VCAM_PID"
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------- audio router ----
+# One routing pass. Prints a line for each stream it moves.
+route_once() {
+  local sinks sources idx target name
+  sinks=$(pactl list short sinks 2>/dev/null) || return 0
+  sources=$(pactl list short sources 2>/dev/null) || return 0
+
+  # Playback (sink inputs): Grok Bot -> grok_to_meet
+  if grep -q "$GROK_SINK" <<<"$sinks"; then
+    while IFS=$'\t' read -r idx target name; do
+      [[ -n $idx ]] || continue
+      if [[ $target != "$GROK_SINK" ]]; then
+        if pactl move-sink-input "$idx" "$GROK_SINK" 2>/dev/null; then
+          echo "$(date '+%F %T') moved Grok Bot playback #$idx ($name) from ${target:-?} to $GROK_SINK"
+        fi
+      fi
+    done < <(pactl list sink-inputs 2>/dev/null | awk -v sinks="$sinks" '
+      BEGIN { n = split(sinks, l, "\n"); for (i = 1; i <= n; i++) { split(l[i], f, "\t"); sn[f[1]] = f[2] } }
+      /^Sink Input #/ { if (id != "") out(); id = substr($3, 2); sink = ""; grok = 0; next }
+      /^\tSink: / { sink = $2 }
+      /application\.name = "Grok Bot"/ { grok = 1 }
+      /application\.process\.binary = "grok-bot"/ { grok = 1 }
+      END { if (id != "") out() }
+      function out() { if (grok) printf "%s\t%s\t%s\n", id, sn[sink], sn[sink] }
+    ')
+  fi
+
+  # Recording (source outputs): Grok Bot -> meet_to_grok_mic
+  if grep -q "$GROK_SOURCE" <<<"$sources"; then
+    while IFS=$'\t' read -r idx target; do
+      [[ -n $idx ]] || continue
+      if [[ $target != "$GROK_SOURCE" ]]; then
+        if pactl move-source-output "$idx" "$GROK_SOURCE" 2>/dev/null; then
+          echo "$(date '+%F %T') moved Grok Bot recording #$idx from ${target:-?} to $GROK_SOURCE"
+        fi
+      fi
+    done < <(pactl list source-outputs 2>/dev/null | awk -v srcs="$sources" '
+      BEGIN { n = split(srcs, l, "\n"); for (i = 1; i <= n; i++) { split(l[i], f, "\t"); sn[f[1]] = f[2] } }
+      /^Source Output #/ { if (id != "") out(); id = substr($3, 2); src = ""; grok = 0; next }
+      /^\tSource: / { src = $2 }
+      /application\.name = "Grok Bot"/ { grok = 1 }
+      /application\.process\.binary = "grok-bot"/ { grok = 1 }
+      END { if (id != "") out() }
+      function out() { if (grok) printf "%s\t%s\n", id, sn[src] }
+    ')
+  fi
+}
+
+watch_loop() {
+  echo "$(date '+%F %T') watcher started (PID $$)"
+  while true; do
+    route_once
+    sleep 1
+  done
+}
+
+start_watch() {
+  local p
+  if p=$(pid_of "$WATCH_PID" "podcaster _watch"); then
+    say "  auto-router:    already running (PID $p)"
+    return 0
+  fi
+  : >"$WATCH_LOG"
+  setsid nohup "$PODCASTER_DIR/bin/podcaster" _watch >>"$WATCH_LOG" 2>&1 </dev/null &
+  echo $! >"$WATCH_PID"
+  sleep 0.5
+  if p=$(pid_of "$WATCH_PID" "podcaster _watch"); then
+    say "  auto-router:    PID $p (keeps Grok Bot on $GROK_SINK / $GROK_SOURCE)"
+  else
+    warn "auto-router failed to start; see $WATCH_LOG"
+    rm -f "$WATCH_PID"
+    return 1
+  fi
+}
+
+# --------------------------------------------------------------- browser ----
+firefox_running() { pgrep -u "$(id -u)" -x firefox >/dev/null 2>&1 || pgrep -u "$(id -u)" -f 'firefox.*-contentproc|firefox/firefox' >/dev/null 2>&1; }
+
+launch_browser() {
+  local url=$1
+  if firefox_running; then
+    warn "Firefox is already running. A new tab would open in that existing instance"
+    warn "WITHOUT the audio-bridge settings (PULSE_SINK=meet_to_grok, PULSE_SOURCE=grok_to_meet_mic)."
+    warn "Close Firefox completely, then run: $BRIDGE browser firefox '$url'"
+    warn "(or set Firefox's mic/speaker by hand to grok_to_meet_mic / meet_to_grok)."
+    return 0
+  fi
+  PULSE_SINK=meet_to_grok PULSE_SOURCE=grok_to_meet_mic \
+    setsid nohup firefox "$url" >/tmp/podcaster-firefox.log 2>&1 </dev/null &
+  say "  browser:        Firefox launched on the audio bridge at $url"
+}
+
+# -------------------------------------------------------------- commands ----
+show_streams() {
+  local found=0
+  while IFS= read -r line; do [[ -n $line ]] && { say "$line"; found=1; }; done < <(
+    pactl list sink-inputs 2>/dev/null | awk -v sinks="$(pactl list short sinks 2>/dev/null)" '
+      BEGIN { n = split(sinks, l, "\n"); for (i = 1; i <= n; i++) { split(l[i], f, "\t"); sn[f[1]] = f[2] } }
+      /^Sink Input #/ { if (id != "") out(); id = substr($3, 2); sink = ""; app = ""; next }
+      /^\tSink: / { sink = $2 }
+      /application\.name = / { app = $0; sub(/.*application\.name = /, "", app); gsub(/"/, "", app) }
+      END { if (id != "") out() }
+      function out() { if (app ~ /Grok Bot|Firefox/) printf "  playback  %-10s #%s -> %s\n", app, id, sn[sink] }
+    '
+    pactl list source-outputs 2>/dev/null | awk -v srcs="$(pactl list short sources 2>/dev/null)" '
+      BEGIN { n = split(srcs, l, "\n"); for (i = 1; i <= n; i++) { split(l[i], f, "\t"); sn[f[1]] = f[2] } }
+      /^Source Output #/ { if (id != "") out(); id = substr($3, 2); src = ""; app = ""; next }
+      /^\tSource: / { src = $2 }
+      /application\.name = / { app = $0; sub(/.*application\.name = /, "", app); gsub(/"/, "", app) }
+      END { if (id != "") out() }
+      function out() { if (app ~ /Grok Bot|Firefox/) printf "  recording %-10s #%s <- %s\n", app, id, sn[src] }
+    '
+  )
+  (( found )) || say "  (no active Grok Bot or Firefox audio streams)"
+}
+
+cmd_up() {
+  local url=${1:-} rc=0
+  say "podcaster up"
+  if "$BRIDGE" up; then say "  audio cables:   meet_to_grok + grok_to_meet up"; else warn "audio-bridge up failed"; rc=1; fi
+  start_vcam || rc=1
+  start_watch || rc=1
+  [[ -n $url ]] && launch_browser "$url"
+  say ""
+  say "Still manual:"
+  say "  1. In Firefox, open Restream Studio / Meet, choose camera '$VCAM_LABEL' (or 'OBS Virtual Camera'),"
+  say "     mic grok_to_meet_mic, speaker meet_to_grok, and click Join."
+  say "  2. Start the voice call with Grozo in Grok Bot (the auto-router moves its audio onto the cables)."
+  return $rc
+}
+
+cmd_down() {
+  say "podcaster down"
+  if pid_of "$VCAM_PID" ffmpeg >/dev/null; then stop_pid "$VCAM_PID" ffmpeg; say "  virtual camera: stopped"; else rm -f "$VCAM_PID"; say "  virtual camera: was not running"; fi
+  if pid_of "$WATCH_PID" "podcaster _watch" >/dev/null; then stop_pid "$WATCH_PID" "podcaster _watch"; say "  auto-router:    stopped"; else rm -f "$WATCH_PID"; say "  auto-router:    was not running"; fi
+  rm -f /tmp/podcaster-*.pid
+  if "$BRIDGE" down; then say "  audio cables:   removed"; else warn "audio-bridge down failed"; fi
+  say "Done. (Firefox and Grok Bot were left running.)"
+}
+
+cmd_status() {
+  local p
+  say "podcaster status"
+  if cables_up; then say "  audio cables:   up"; else say "  audio cables:   down"; fi
+  if p=$(pid_of "$VCAM_PID" ffmpeg); then
+    say "  virtual camera: running on $VCAM_DEV, ffmpeg PID $p, CPU $(ps -p "$p" -o %cpu= | tr -d ' ')%, MEM $(ps -p "$p" -o %mem= | tr -d ' ')%"
+  else
+    say "  virtual camera: not running"
+  fi
+  if [[ -e $VCAM_DEV ]]; then
+    say "  $VCAM_DEV:       present ($(stat -c '%A %U:%G' "$VCAM_DEV"))$( [[ -r $VCAM_DEV && -w $VCAM_DEV ]] && echo ', readable/writable by '"$(id -un)" || echo ', NO access for '"$(id -un)")"
+  else
+    say "  $VCAM_DEV:       missing"
+  fi
+  if p=$(pid_of "$WATCH_PID" "podcaster _watch"); then say "  auto-router:    running, PID $p"; else say "  auto-router:    not running"; fi
+  say "  audio streams:"
+  show_streams
+}
+
+case "${1:-}" in
+  up|start) shift; cmd_up "$@" ;;
+  down|stop) cmd_down ;;
+  status) cmd_status ;;
+  _watch) watch_loop ;;
+  *) echo "usage: podcaster up|start [url] | down|stop | status" >&2; exit 2 ;;
+esac
