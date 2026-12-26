@@ -1,0 +1,10 @@
+# progress.ai
+
+2026-12-26-16:55 Update – Spec 001: add podcaster script and Matrix loop video:
+- Dan asked to push the unpushed podcaster work from della, open a PR, and share the link. Dan merges; the bot does not merge.
+- Pulled latest `main` at `fb3f78c` ("Add audio bridge between Grok Bot and browser calls"). The repo has no `start.ai`, `.repo_ai`, or `.gitignore`, so the spec/progress conventions were taken from Dan's other repos (`specs/NNN-name/spec.md`, numbered branch names).
+- Branch `001-add-podcaster-script`.
+- Added `bin/podcaster` (executable, md5 `75f44e867538babbe222ca4bce783fb5`, same on della and nathan; `bash -n` passes) and `assets/grozo-matrix-loop.mp4` (md5 `60b95fec23a3e9eda8cfc3668cada670`, same on della, nathan, and the box; 1280x720, 30 fps, 10 s H.264 loop).
+- Added `specs/001-add-podcaster-script/spec.md` and this `progress.ai`.
+- Left out `render_matrix.py` because it hardcodes box paths and box-only fonts (see spec).
+- Authenticated as the ai-codex-dan GitHub App. PR opened for Dan to review and merge.
