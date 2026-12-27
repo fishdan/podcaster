@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Two one-way virtual cables between Google Meet (browser) and Grok Bot.
-#   browser speaker -> meet_to_grok -> meet_to_grok_mic -> Grok microphone
-#   Grok speaker    -> grok_to_meet -> grok_to_meet_mic -> browser microphone
+# Two one-way virtual cables between the browser (Restream Studio, Google Meet,
+# or any other browser call) and Grok Bot.
+#   browser speaker -> browser_to_grok -> browser_to_grok_mic -> Grok microphone
+#   Grok speaker    -> grok_to_browser -> grok_to_browser_mic -> browser microphone
 # Keeping them separate means Grok never hears itself. Lasts until `down` or a
 # PipeWire restart. OBS can record each side from the cables' monitors.
 set -euo pipefail
 
-CABLES=(meet_to_grok grok_to_meet)
+CABLES=(browser_to_grok grok_to_browser)
 
 have() { pactl list short "$1" | cut -f2 | grep -qx "$2"; }
 
@@ -36,7 +37,7 @@ case "${1:-}" in
   up) up ;;
   down) down ;;
   status) pactl list short sinks; pactl list short sources ;;
-  browser) shift; up; PULSE_SINK=meet_to_grok PULSE_SOURCE=grok_to_meet_mic exec "${@:-firefox}" ;;
-  grok) shift; up; PULSE_SINK=grok_to_meet PULSE_SOURCE=meet_to_grok_mic exec "${@:-grok-bot}" ;;
+  browser) shift; up; PULSE_SINK=browser_to_grok PULSE_SOURCE=grok_to_browser_mic exec "${@:-firefox}" ;;
+  grok) shift; up; PULSE_SINK=grok_to_browser PULSE_SOURCE=browser_to_grok_mic exec "${@:-grok-bot}" ;;
   *) echo "usage: audio-bridge up|down|status|browser [cmd...]|grok [cmd...]" >&2; exit 2 ;;
 esac
