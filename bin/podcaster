@@ -2,7 +2,7 @@
 # podcaster - one-command setup for Grozo joining a Restream / Meet podcast.
 #
 #   podcaster up [url]   (alias: start)
-#       1. bring up the meet_to_grok / grok_to_meet virtual audio cables
+#       1. bring up the browser_to_grok / grok_to_browser virtual audio cables
 #       2. make sure the v4l2loopback virtual camera exists at /dev/video10
 #       3. loop the Matrix video into /dev/video10 with ffmpeg (no OBS needed)
 #       4. start a watcher that keeps Grok Bot's voice-call audio on the cables
@@ -23,9 +23,10 @@ VCAM_PID=/tmp/podcaster-vcam.pid
 VCAM_LOG=/tmp/podcaster-vcam.log
 WATCH_PID=/tmp/podcaster-watch.pid
 WATCH_LOG=/tmp/podcaster-watch.log
+PREV_SOURCE_FILE=/tmp/podcaster-prev-default-source
 
-GROK_SINK=grok_to_meet          # Grok Bot playback goes here
-GROK_SOURCE=meet_to_grok_mic    # Grok Bot records from here
+GROK_SINK=grok_to_browser          # Grok Bot playback goes here
+GROK_SOURCE=browser_to_grok_mic    # Grok Bot records from here
 
 say()  { printf '%s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
@@ -55,7 +56,7 @@ stop_pid() {  # FILE PATTERN
 have_sink()   { pactl list short sinks   | cut -f2 | grep -qx "$1"; }
 have_source() { pactl list short sources | cut -f2 | grep -qx "$1"; }
 
-cables_up() { have_sink meet_to_grok && have_sink grok_to_meet && have_source meet_to_grok_mic && have_source grok_to_meet_mic; }
+cables_up() { have_sink browser_to_grok && have_sink grok_to_browser && have_source browser_to_grok_mic && have_source grok_to_browser_mic; }
 
 # ---------------------------------------------------------------- video ----
 ensure_vcam_device() {
@@ -99,6 +100,53 @@ start_vcam() {
   fi
 }
 
+# ------------------------------------------------------ default source ----
+# Grok Bot opens whatever the default source is when a voice call starts, and it
+# may refuse a monitor (e.g. nx_voice_out.monitor). Make browser_to_grok_mic the
+# default so a new call picks it up with no PULSE_SOURCE launch flag.
+save_and_set_default_source() {
+  local cur
+  cur=$(pactl get-default-source 2>/dev/null || true)
+  if [[ $cur == "$GROK_SOURCE" ]]; then
+    if [[ -r $PREV_SOURCE_FILE ]]; then
+      say "  default source: already $GROK_SOURCE (will restore $(cat "$PREV_SOURCE_FILE") on down)"
+    else
+      say "  default source: already $GROK_SOURCE"
+    fi
+    return 0
+  fi
+  if [[ -n $cur ]]; then
+    printf '%s\n' "$cur" >"$PREV_SOURCE_FILE"
+  fi
+  if pactl set-default-source "$GROK_SOURCE" 2>/dev/null; then
+    say "  default source: $GROK_SOURCE${cur:+ (was $cur; restored on down)}"
+  else
+    warn "could not set default source to $GROK_SOURCE"
+    return 1
+  fi
+}
+
+restore_default_source() {
+  local prev cur
+  [[ -r $PREV_SOURCE_FILE ]] || return 0
+  prev=$(cat "$PREV_SOURCE_FILE" 2>/dev/null || true)
+  cur=$(pactl get-default-source 2>/dev/null || true)
+  if [[ -z $prev ]]; then
+    :
+  elif [[ $cur != "$GROK_SOURCE" && -n $cur ]]; then
+    say "  default source: left as $cur (changed since up)"
+  elif have_source "$prev"; then
+    if pactl set-default-source "$prev" 2>/dev/null; then
+      say "  default source: restored to $prev"
+    else
+      warn "could not restore default source to $prev"
+    fi
+  else
+    say "  default source: previous source $prev no longer exists; left unchanged"
+  fi
+  rm -f "$PREV_SOURCE_FILE"
+}
+
 # ---------------------------------------------------------- audio router ----
 # One routing pass. Prints a line for each stream it moves.
 route_once() {
@@ -106,7 +154,7 @@ route_once() {
   sinks=$(pactl list short sinks 2>/dev/null) || return 0
   sources=$(pactl list short sources 2>/dev/null) || return 0
 
-  # Playback (sink inputs): Grok Bot -> grok_to_meet
+  # Playback (sink inputs): Grok Bot -> grok_to_browser
   if grep -q "$GROK_SINK" <<<"$sinks"; then
     while IFS=$'\t' read -r idx target name; do
       [[ -n $idx ]] || continue
@@ -126,7 +174,7 @@ route_once() {
     ')
   fi
 
-  # Recording (source outputs): Grok Bot -> meet_to_grok_mic
+  # Recording (source outputs): Grok Bot -> browser_to_grok_mic
   if grep -q "$GROK_SOURCE" <<<"$sources"; then
     while IFS=$'\t' read -r idx target; do
       [[ -n $idx ]] || continue
@@ -181,12 +229,12 @@ launch_browser() {
   local url=$1
   if firefox_running; then
     warn "Firefox is already running. A new tab would open in that existing instance"
-    warn "WITHOUT the audio-bridge settings (PULSE_SINK=meet_to_grok, PULSE_SOURCE=grok_to_meet_mic)."
+    warn "WITHOUT the audio-bridge settings (PULSE_SINK=browser_to_grok, PULSE_SOURCE=grok_to_browser_mic)."
     warn "Close Firefox completely, then run: $BRIDGE browser firefox '$url'"
-    warn "(or set Firefox's mic/speaker by hand to grok_to_meet_mic / meet_to_grok)."
+    warn "(or set Firefox's mic/speaker by hand to grok_to_browser_mic / browser_to_grok)."
     return 0
   fi
-  PULSE_SINK=meet_to_grok PULSE_SOURCE=grok_to_meet_mic \
+  PULSE_SINK=browser_to_grok PULSE_SOURCE=grok_to_browser_mic \
     setsid nohup firefox "$url" >/tmp/podcaster-firefox.log 2>&1 </dev/null &
   say "  browser:        Firefox launched on the audio bridge at $url"
 }
@@ -218,15 +266,21 @@ show_streams() {
 cmd_up() {
   local url=${1:-} rc=0
   say "podcaster up"
-  if "$BRIDGE" up; then say "  audio cables:   meet_to_grok + grok_to_meet up"; else warn "audio-bridge up failed"; rc=1; fi
+  if "$BRIDGE" up; then
+    say "  audio cables:   browser_to_grok + grok_to_browser up"
+    save_and_set_default_source || rc=1
+  else
+    warn "audio-bridge up failed"; rc=1
+  fi
   start_vcam || rc=1
   start_watch || rc=1
   [[ -n $url ]] && launch_browser "$url"
   say ""
   say "Still manual:"
   say "  1. In Firefox, open Restream Studio / Meet, choose camera '$VCAM_LABEL' (or 'OBS Virtual Camera'),"
-  say "     mic grok_to_meet_mic, speaker meet_to_grok, and click Join."
-  say "  2. Start the voice call with Grozo in Grok Bot (the auto-router moves its audio onto the cables)."
+  say "     mic grok_to_browser_mic, speaker browser_to_grok, and click Join."
+  say "  2. Start the voice call with Grozo in Grok Bot (it records from the default source $GROK_SOURCE;"
+  say "     the auto-router keeps its audio on the cables). If a call was already open, restart it."
   return $rc
 }
 
@@ -235,6 +289,9 @@ cmd_down() {
   if pid_of "$VCAM_PID" ffmpeg >/dev/null; then stop_pid "$VCAM_PID" ffmpeg; say "  virtual camera: stopped"; else rm -f "$VCAM_PID"; say "  virtual camera: was not running"; fi
   if pid_of "$WATCH_PID" "podcaster _watch" >/dev/null; then stop_pid "$WATCH_PID" "podcaster _watch"; say "  auto-router:    stopped"; else rm -f "$WATCH_PID"; say "  auto-router:    was not running"; fi
   rm -f /tmp/podcaster-*.pid
+  # Restore the default source before the cables go away: unloading the
+  # default source makes PulseAudio/PipeWire fall back to another one.
+  restore_default_source
   if "$BRIDGE" down; then say "  audio cables:   removed"; else warn "audio-bridge down failed"; fi
   say "Done. (Firefox and Grok Bot were left running.)"
 }

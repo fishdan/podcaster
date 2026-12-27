@@ -8,3 +8,12 @@
 - Added `specs/001-add-podcaster-script/spec.md` and this `progress.ai`.
 - Left out `render_matrix.py` because it hardcodes box paths and box-only fonts (see spec).
 - Authenticated as the ai-codex-dan GitHub App. PR opened for Dan to review and merge.
+
+2026-12-26-23:55 Update – Spec 002: generic browser audio cables:
+- Dan agreed on the voice call to rename the cables so they work for Restream, Meet, or any Firefox call, and to make Grok Bot pick up the virtual mic without a `PULSE_SOURCE` flag.
+- Pulled latest `main` at `921b657` (merge of PR #1). No `start.ai` or `.repo_ai` in the repo.
+- Branch `002-generic-browser-audio-cables`.
+- Renamed `meet_to_grok`/`grok_to_meet` (and `_mic`) to `browser_to_grok`/`grok_to_browser` in `bin/audio-bridge`, `bin/podcaster`, and `README.md`.
+- `podcaster up` now sets the default source to `browser_to_grok_mic`, saving the previous default to `/tmp/podcaster-prev-default-source`. `podcaster down` restores it (if it still exists) before removing the cables.
+- `bash -n` passes. Checked cable creation, the `browser`/`grok` env, and default-source save/restore on an isolated PulseAudio server on the box. nathan was not touched.
+- Added `specs/002-generic-browser-audio-cables/spec.md`. PR opened for Dan to review and merge.

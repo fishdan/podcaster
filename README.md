@@ -31,9 +31,9 @@ Run these in a terminal on the machine's own desktop, not over SSH.
 
        ~/dev/podcaster/bin/audio-bridge browser firefox https://meet.google.com
 
-4. In Meet, choose `grok_to_meet_mic` as the microphone.
+4. In Meet, choose `grok_to_browser_mic` as the microphone.
 5. Start a voice call in Grok Bot. If it offers a microphone choice, pick
-   `meet_to_grok_mic`.
+   `browser_to_grok_mic`.
 6. Join the meeting yourself from another device. This browser is Grok's seat,
    and its audio does not reach this machine's speakers.
 7. Tell the other people in the call that an AI is listening.
@@ -50,12 +50,12 @@ Docs: https://docs.x.ai/developers/model-capabilities/audio/speech-to-speech
 
 ## Audio bridge
 
-    browser speaker -> meet_to_grok -> meet_to_grok_mic -> Grok microphone
-    Grok speaker    -> grok_to_meet -> grok_to_meet_mic -> browser microphone
+    browser speaker -> browser_to_grok -> browser_to_grok_mic -> Grok microphone
+    Grok speaker    -> grok_to_browser -> grok_to_browser_mic -> browser microphone
 
 - `bin/audio-bridge up | down | status` manages the cables. The `browser` and
   `grok` commands create them if missing. They disappear on reboot.
-- To record in OBS, capture `meet_to_grok.monitor` and `grok_to_meet.monitor`.
+- To record in OBS, capture `browser_to_grok.monitor` and `grok_to_browser.monitor`.
 - One early test had sound on Grok's mic when it should have been silent. It did
   not recur in five more runs, so it was probably leftover audio from the test
   before. If Grok seems to hear itself, look here first.
