@@ -17,3 +17,12 @@
 - `podcaster up` now sets the default source to `browser_to_grok_mic`, saving the previous default to `/tmp/podcaster-prev-default-source`. `podcaster down` restores it (if it still exists) before removing the cables.
 - `bash -n` passes. Checked cable creation, the `browser`/`grok` env, and default-source save/restore on an isolated PulseAudio server on the box. nathan was not touched.
 - Added `specs/002-generic-browser-audio-cables/spec.md`. PR opened for Dan to review and merge.
+
+2026-12-27-19:49 Update – Spec 003: horizontal flip for the virtual camera:
+- On the live Restream call (2026-12-27), Dan said the virtual camera image was reversed and asked for it to be flipped. After it looked right, he said "Yes, please" to making the flip permanent.
+- Pulled latest `main` at `96fe3c6` (merge of PR #2). No `start.ai` or `.repo_ai` in the repo.
+- Branch `003-horizontal-flip-vcam`.
+- `bin/podcaster`: added `HFLIP="${HFLIP:-1}"`. `start_vcam` now uses `-vf hflip,format=yuyv422` by default and `-vf format=yuyv422` with `HFLIP=0`. Documented `HFLIP=0` under `VIDEO=...` in the header comments.
+- `README.md` left unchanged; it does not document `bin/podcaster` or `VIDEO`.
+- `bash -n bin/podcaster` passes. Rendered the first loop frame on the box: default and `HFLIP=1` match, and the default is the horizontal mirror of `HFLIP=0`. nathan was not touched; the live podcast is running there with ffmpeg already flipped.
+- Added `specs/003-horizontal-flip-vcam/spec.md`. PR opened for Dan to review and merge.

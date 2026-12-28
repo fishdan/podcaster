@@ -11,11 +11,14 @@
 #   podcaster status                     show what is running
 #
 # Env: VIDEO=/path/to/file.mp4   use a different loop video
+#      HFLIP=0                   do not flip the virtual camera horizontally
+#                                (default HFLIP=1 flips it, because call apps mirror webcams)
 set -uo pipefail
 
 PODCASTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BRIDGE="$PODCASTER_DIR/bin/audio-bridge"
 VIDEO="${VIDEO:-$PODCASTER_DIR/assets/grozo-matrix-loop.mp4}"
+HFLIP="${HFLIP:-1}"   # 1 = flip the virtual camera horizontally (default), 0 = leave it as-is
 VCAM_DEV=/dev/video10
 VCAM_LABEL="Grozo Virtual Camera"
 
@@ -85,8 +88,12 @@ start_vcam() {
   [[ -f $VIDEO ]] || { warn "video not found: $VIDEO"; return 1; }
   ensure_vcam_device || return 1
   : >"$VCAM_LOG"
+  # Browsers and call apps (Restream, Meet) mirror the local camera preview, so
+  # the loop video looks reversed unless it is flipped first. HFLIP=0 disables.
+  local vf=format=yuyv422
+  [[ $HFLIP == 1 ]] && vf="hflip,$vf"
   setsid nohup ffmpeg -nostdin -loglevel warning -stream_loop -1 -re -i "$VIDEO" \
-    -vf format=yuyv422 -f v4l2 "$VCAM_DEV" >>"$VCAM_LOG" 2>&1 </dev/null &
+    -vf "$vf" -f v4l2 "$VCAM_DEV" >>"$VCAM_LOG" 2>&1 </dev/null &
   echo $! >"$VCAM_PID"
   sleep 1.5
   if p=$(pid_of "$VCAM_PID" "ffmpeg"); then
